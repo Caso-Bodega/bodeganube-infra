@@ -23,6 +23,8 @@ bodeganube-infra
 ├── docker-compose.swarm.yml    el mismo sistema para Docker Swarm: replicas, secretos, red overlay
 ├── postgres/01-crear-bases.sql una base de datos por microservicio (Database per Service)
 ├── swarm/scripts/              iniciar el manager, unir nodos, crear secretos, desplegar, escalar, estado
+├── cloudformation/swarm-ec2.yaml   las 3 instancias EC2 del cluster (infraestructura como codigo)
+├── .github/workflows/infra.yml     pipeline: validar, provisionar EC2, armar el cluster y desplegar el stack
 └── scripts/actualizar-credenciales-aws.ps1   copia las credenciales del Learner Lab a los secretos de GitHub
 ```
 
@@ -157,6 +159,40 @@ las 90 respondieron 200. Si la nueva versión no queda healthy en 60 s, Swarm vu
 | Imágenes inmutables por commit (`sha-<commit>`) | — | se puede volver a cualquier versión | se sabe exactamente qué código corre |
 | PostgreSQL fijado al manager con volumen | — | los datos sobreviven a reinicios | **limitación**: es un punto único; en producción se usaría Amazon RDS Multi-AZ |
 | 1 solo manager | — | **limitación**: si cae, los servicios siguen corriendo pero no se puede administrar; para alta disponibilidad se agregan 2 managers (ver arriba) | — |
+
+## 3. Provisionar el clúster en AWS (AWS Academy Learner Lab)
+
+### Recursos (`cloudformation/swarm-ec2.yaml`)
+- **Grupo de seguridad**: 22 (SSH) y 8080 (gateway) desde Internet; 2377/tcp, 7946/tcp-udp y 4789/udp solo
+  entre los nodos del clúster.
+- **3 instancias EC2** `t3.medium` con Amazon Linux 2023 y disco de 20 GB. Docker se instala al arrancar
+  (`UserData`), con el nombre de host `bodeganube-manager-1`, `-worker-1` y `-worker-2`.
+- **IP elástica** para el manager: no cambia aunque el Learner Lab apague y vuelva a encender las instancias.
+- Llave SSH `vockey` (el archivo `labsuser.pem` del Learner Lab) y la VPC por defecto.
+
+### Pipeline (`.github/workflows/infra.yml`)
+
+| Etapa | Cuándo | Qué hace |
+|---|---|---|
+| 1. Validar | siempre (también en los PR) | `cfn-lint` a la plantilla, `docker stack config` al archivo del stack y ShellCheck a los scripts |
+| 2. Provisionar EC2 | push a `main` o *Run workflow* | `aws cloudformation deploy` del stack `bodeganube-swarm` y obtiene las IP de los nodos |
+| 3. Configurar el clúster | después de la 2 | espera que Docker esté instalado, copia los archivos al manager, `init-manager.sh`, une los workers con `unir-nodo.sh`, crea los secretos y corre `desplegar.sh`; al final verifica `http://<manager>:8080/actuator/health` |
+
+El resumen de la ejecución muestra la IP del manager: ese es el valor del secreto `SWARM_HOST`.
+
+### Secretos de la organización en GitHub
+
+| Secreto | De dónde sale |
+|---|---|
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | Learner Lab → *AWS Details* → *AWS CLI: Show*. **Caducan cada 4 horas**: `scripts/actualizar-credenciales-aws.ps1` los actualiza desde el portapapeles |
+| `SWARM_SSH_KEY` | Learner Lab → *AWS Details* → *Download PEM* (contenido completo de `labsuser.pem`) |
+| `SWARM_HOST` | IP pública del manager (resumen del pipeline `infra.yml`) |
+| `WEBHOOK_API_KEY` | clave aleatoria compartida entre la Lambda procesadora y el gateway |
+
+### Notas del Learner Lab
+- Las instancias se apagan cuando termina la sesión del laboratorio y vuelven a encender con *Start Lab*. El
+  clúster se recupera solo (Swarm guarda su estado y el manager mantiene su IP elástica).
+- El rol `LabRole` y la llave `vockey` ya existen en la cuenta; la plantilla no crea roles IAM.
 
 ## Ramas
 `main` tiene la versión entregada, `develop` integra el trabajo en curso y cada cambio entra desde una rama
