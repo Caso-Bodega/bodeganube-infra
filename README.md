@@ -25,6 +25,7 @@ bodeganube-infra
 ├── swarm/scripts/              iniciar el manager, unir nodos, crear secretos, desplegar, escalar, estado
 ├── cloudformation/swarm-ec2.yaml   las 3 instancias EC2 del cluster (infraestructura como codigo)
 ├── .github/workflows/infra.yml     pipeline: validar, provisionar EC2, armar el cluster y desplegar el stack
+├── pruebas/                    e2e.ps1 (flujo completo) y carga.ps1 (pico de ventas)
 └── scripts/actualizar-credenciales-aws.ps1   copia las credenciales del Learner Lab a los secretos de GitHub
 ```
 
@@ -193,6 +194,35 @@ El resumen de la ejecución muestra la IP del manager: ese es el valor del secre
 - Las instancias se apagan cuando termina la sesión del laboratorio y vuelven a encender con *Start Lab*. El
   clúster se recupera solo (Swarm guarda su estado y el manager mantiene su IP elástica).
 - El rol `LabRole` y la llave `vockey` ya existen en la cuenta; la plantilla no crea roles IAM.
+
+## 4. Pruebas de extremo a extremo y de carga
+Scripts de PowerShell (Windows PowerShell 5.1 o PowerShell 7) en `pruebas/`:
+
+```powershell
+# En la nube: URL de Amazon API Gateway (salida ApiUrl del stack bodeganube-api) y el secreto WEBHOOK_TOKEN
+.\pruebas\e2e.ps1   -ApiUrl https://<id>.execute-api.us-east-1.amazonaws.com -WebhookToken "<token>"
+.\pruebas\carga.ps1 -ApiUrl https://<id>.execute-api.us-east-1.amazonaws.com -WebhookToken "<token>" -Cantidad 100
+
+# En local (docker compose): el aviso va directo al gateway con la API key
+.\pruebas\e2e.ps1 -ApiUrl http://localhost:8080
+```
+
+**`e2e.ps1`** recorre el flujo completo y marca OK/FALLA en cada paso: login del operario y del comercio →
+creación de un producto → webhook (202 en menos de un segundo) → la orden aparece `LISTA_PARA_PICKING` después de
+pasar por SQS y las dos Lambdas (mide cuánto tardó) → el stock queda reservado → el mismo aviso reenviado no
+duplica la orden → picking, empaque, despacho con tracking y descuento de stock → el comercio solo ve sus órdenes,
+sin JWT se responde 401 y un comercio no puede crear productos (403).
+
+**`carga.ps1`** simula un pico de ventas: envía N avisos en paralelo, mide en cuánto tiempo quedan todas las
+órdenes listas y comprueba que el stock reservado sea exactamente N (sin sobreventa). Para la demostración de
+escalabilidad se corre mientras se escala ms-ordenes en el clúster:
+```bash
+bash swarm/scripts/escalar.sh ms-ordenes 4   # durante la carga
+bash swarm/scripts/estado.sh                 # replicas repartidas entre los nodos
+bash swarm/scripts/escalar.sh ms-ordenes 2   # al terminar
+```
+Esta prueba encontró un error real en ms-inventario: con 40 reservas simultáneas del mismo producto solo se
+registraban 11. Se corrigió con un bloqueo de fila en la base de datos (ver README de ms-inventario).
 
 ## Ramas
 `main` tiene la versión entregada, `develop` integra el trabajo en curso y cada cambio entra desde una rama
