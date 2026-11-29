@@ -1,0 +1,206 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  BodegaNube (JVY0101) - Cluster Docker Swarm en Amazon EC2: 1 nodo manager y 2 nodos worker con Docker
+  instalado al arrancar. Pensado para AWS Academy Learner Lab (llave vockey, VPC por defecto, us-east-1).
+
+Parameters:
+  Proyecto:
+    Type: String
+    Default: bodeganube
+    Description: Prefijo de los nombres y etiqueta Proyecto de todos los recursos.
+  TipoInstancia:
+    Type: String
+    Default: t3.medium
+    AllowedValues: [t3.small, t3.medium, t3.large]
+    Description: Tamano de cada nodo. t3.medium (2 vCPU, 4 GiB) alcanza para las replicas del stack.
+  NombreLlave:
+    Type: AWS::EC2::KeyPair::KeyName
+    Default: vockey
+    Description: Par de llaves para SSH. En Learner Lab es vockey (el archivo labsuser.pem).
+  ImagenAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Ultima Amazon Linux 2023 (la resuelve AWS al crear el stack).
+  CidrPermitido:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: >-
+      Origen permitido para SSH (22) y para el gateway (8080). Queda abierto porque GitHub Actions y
+      Amazon API Gateway no tienen una IP fija.
+
+Resources:
+  # ---------------------------------------------------------------------------------------------------
+  # Red: un grupo de seguridad para los 3 nodos
+  # ---------------------------------------------------------------------------------------------------
+  GrupoSeguridad:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: BodegaNube Swarm - SSH, gateway 8080 y puertos internos de Docker Swarm
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref CidrPermitido
+          Description: SSH para administrar los nodos y para el despliegue desde GitHub Actions
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: !Ref CidrPermitido
+          Description: Spring Cloud Gateway (unica puerta de entrada al backend)
+      Tags:
+        - Key: Name
+          Value: !Sub "${Proyecto}-swarm"
+        - Key: Proyecto
+          Value: !Ref Proyecto
+
+  # Puertos de Docker Swarm abiertos SOLO entre los nodos del cluster (mismo grupo de seguridad)
+  IngresoGestionSwarm:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt GrupoSeguridad.GroupId
+      SourceSecurityGroupId: !GetAtt GrupoSeguridad.GroupId
+      IpProtocol: tcp
+      FromPort: 2377
+      ToPort: 2377
+      Description: Gestion del cluster (los nodos hablan con el manager)
+  IngresoNodosTcp:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt GrupoSeguridad.GroupId
+      SourceSecurityGroupId: !GetAtt GrupoSeguridad.GroupId
+      IpProtocol: tcp
+      FromPort: 7946
+      ToPort: 7946
+      Description: Descubrimiento entre nodos (TCP)
+  IngresoNodosUdp:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt GrupoSeguridad.GroupId
+      SourceSecurityGroupId: !GetAtt GrupoSeguridad.GroupId
+      IpProtocol: udp
+      FromPort: 7946
+      ToPort: 7946
+      Description: Descubrimiento entre nodos (UDP)
+  IngresoOverlay:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt GrupoSeguridad.GroupId
+      SourceSecurityGroupId: !GetAtt GrupoSeguridad.GroupId
+      IpProtocol: udp
+      FromPort: 4789
+      ToPort: 4789
+      Description: Trafico de la red overlay entre contenedores (VXLAN)
+
+  # ---------------------------------------------------------------------------------------------------
+  # Nodos: Docker se instala con UserData (cloud-init) al crear cada instancia
+  # ---------------------------------------------------------------------------------------------------
+  Manager:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref ImagenAmi
+      InstanceType: !Ref TipoInstancia
+      KeyName: !Ref NombreLlave
+      SecurityGroupIds:
+        - !GetAtt GrupoSeguridad.GroupId
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 20
+            VolumeType: gp3
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          hostnamectl set-hostname ${Proyecto}-manager-1
+          dnf install -y docker
+          systemctl enable --now docker
+          usermod -aG docker ec2-user
+      Tags:
+        - Key: Name
+          Value: !Sub "${Proyecto}-manager-1"
+        - Key: Proyecto
+          Value: !Ref Proyecto
+        - Key: Rol
+          Value: manager
+
+  Worker1:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref ImagenAmi
+      InstanceType: !Ref TipoInstancia
+      KeyName: !Ref NombreLlave
+      SecurityGroupIds:
+        - !GetAtt GrupoSeguridad.GroupId
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 20
+            VolumeType: gp3
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          hostnamectl set-hostname ${Proyecto}-worker-1
+          dnf install -y docker
+          systemctl enable --now docker
+          usermod -aG docker ec2-user
+      Tags:
+        - Key: Name
+          Value: !Sub "${Proyecto}-worker-1"
+        - Key: Proyecto
+          Value: !Ref Proyecto
+        - Key: Rol
+          Value: worker
+
+  Worker2:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref ImagenAmi
+      InstanceType: !Ref TipoInstancia
+      KeyName: !Ref NombreLlave
+      SecurityGroupIds:
+        - !GetAtt GrupoSeguridad.GroupId
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 20
+            VolumeType: gp3
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          hostnamectl set-hostname ${Proyecto}-worker-2
+          dnf install -y docker
+          systemctl enable --now docker
+          usermod -aG docker ec2-user
+      Tags:
+        - Key: Name
+          Value: !Sub "${Proyecto}-worker-2"
+        - Key: Proyecto
+          Value: !Ref Proyecto
+        - Key: Rol
+          Value: worker
+
+  # IP publica fija para el manager: no cambia cuando el Learner Lab apaga y vuelve a encender las
+  # instancias, asi el secreto SWARM_HOST y la integracion de API Gateway siguen sirviendo.
+  IpElasticaManager:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      InstanceId: !Ref Manager
+      Tags:
+        - Key: Name
+          Value: !Sub "${Proyecto}-manager-1"
+        - Key: Proyecto
+          Value: !Ref Proyecto
+
+Outputs:
+  ManagerIpPublica:
+    Description: IP publica fija del manager (valor del secreto SWARM_HOST)
+    Value: !Ref IpElasticaManager
+  ManagerIpPrivada:
+    Description: IP privada del manager; los workers se unen a ella en el puerto 2377
+    Value: !GetAtt Manager.PrivateIp
+  GatewayUrl:
+    Description: URL del Spring Cloud Gateway en el cluster
+    Value: !Sub "http://${IpElasticaManager}:8080"
+  GrupoSeguridadId:
+    Description: Grupo de seguridad de los nodos
+    Value: !GetAtt GrupoSeguridad.GroupId

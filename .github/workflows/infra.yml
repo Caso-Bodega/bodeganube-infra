@@ -1,0 +1,178 @@
+# =====================================================================================================
+# Pipeline de la INFRAESTRUCTURA del cluster Docker Swarm - Caso BodegaNube (JVY0101)
+#
+#   Pull request         ->  1. Validar plantilla CloudFormation, docker-compose.swarm.yml y scripts.
+#   Push a main / manual ->  1 + 2. Provisionar las 3 instancias EC2 con CloudFormation.
+#                            3. Configurar el cluster: iniciar el manager, unir los workers por SSH con los
+#                               scripts de swarm/scripts, crear los secretos y desplegar el stack.
+#
+# Secretos de la organizacion: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN (Learner Lab),
+# SWARM_SSH_KEY (contenido de labsuser.pem) y WEBHOOK_API_KEY (la misma clave que usan las Lambdas).
+# =====================================================================================================
+name: Infraestructura Swarm
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - "cloudformation/**"
+      - "swarm/**"
+      - "postgres/**"
+      - "docker-compose.swarm.yml"
+      - ".github/workflows/infra.yml"
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-east-1
+  PROYECTO: bodeganube
+  STACK_CFN: bodeganube-swarm
+
+jobs:
+  # --------------------------------------------------------------------------------------------------
+  validar:
+    name: 1. Validar
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar el codigo
+        uses: actions/checkout@v4
+      - name: Plantilla CloudFormation (cfn-lint)
+        run: |
+          pip install --quiet cfn-lint
+          cfn-lint cloudformation/swarm-ec2.yaml
+      - name: Archivo del stack (docker stack config)
+        run: docker stack config -c docker-compose.swarm.yml > /dev/null && echo "docker-compose.swarm.yml valido"
+      - name: Scripts del cluster (ShellCheck)
+        run: shellcheck swarm/scripts/*.sh
+
+  # --------------------------------------------------------------------------------------------------
+  provisionar:
+    name: 2. Provisionar EC2 (CloudFormation)
+    needs: validar
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      manager: ${{ steps.ips.outputs.manager }}
+      manager_privada: ${{ steps.ips.outputs.manager_privada }}
+      workers: ${{ steps.ips.outputs.workers }}
+    steps:
+      - name: Descargar el codigo
+        uses: actions/checkout@v4
+
+      - name: Credenciales de AWS (Learner Lab)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Crear o actualizar las instancias
+        run: |
+          aws cloudformation deploy \
+            --stack-name "$STACK_CFN" \
+            --template-file cloudformation/swarm-ec2.yaml \
+            --parameter-overrides Proyecto="$PROYECTO" \
+            --tags Proyecto="$PROYECTO" \
+            --no-fail-on-empty-changeset
+
+      - name: Obtener las IP de los nodos
+        id: ips
+        run: |
+          salida() {
+            aws cloudformation describe-stacks --stack-name "$STACK_CFN" \
+              --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text
+          }
+          # Las IP publicas de los workers se consultan en EC2 porque cambian si el Learner Lab se reinicia
+          WORKERS=$(aws ec2 describe-instances \
+            --filters "Name=tag:Proyecto,Values=$PROYECTO" "Name=tag:Rol,Values=worker" "Name=instance-state-name,Values=running" \
+            --query "Reservations[].Instances[].PublicIpAddress" --output text | tr '\t' ' ')
+          {
+            echo "manager=$(salida ManagerIpPublica)"
+            echo "manager_privada=$(salida ManagerIpPrivada)"
+            echo "workers=$WORKERS"
+          } >> "$GITHUB_OUTPUT"
+
+  # --------------------------------------------------------------------------------------------------
+  configurar-swarm:
+    name: 3. Configurar el cluster y desplegar el stack
+    needs: provisionar
+    runs-on: ubuntu-latest
+    env:
+      MANAGER: ${{ needs.provisionar.outputs.manager }}
+      MANAGER_PRIVADA: ${{ needs.provisionar.outputs.manager_privada }}
+      WORKERS: ${{ needs.provisionar.outputs.workers }}
+      SWARM_SSH_KEY: ${{ secrets.SWARM_SSH_KEY }}
+      WEBHOOK_API_KEY: ${{ secrets.WEBHOOK_API_KEY }}
+      SSH_OPCIONES: -i ~/.ssh/swarm.pem -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10
+    steps:
+      - name: Descargar el codigo
+        uses: actions/checkout@v4
+
+      - name: Revisar los secretos y preparar la llave SSH
+        run: |
+          for s in SWARM_SSH_KEY WEBHOOK_API_KEY; do
+            if [ -z "${!s}" ]; then echo "::error::Falta el secreto $s en la organizacion"; exit 1; fi
+          done
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SWARM_SSH_KEY" > ~/.ssh/swarm.pem
+          chmod 600 ~/.ssh/swarm.pem
+
+      - name: Esperar que Docker este instalado en los 3 nodos
+        run: |
+          for ip in $MANAGER $WORKERS; do
+            for intento in $(seq 1 30); do
+              # shellcheck disable=SC2086
+              if ssh $SSH_OPCIONES "ec2-user@$ip" 'sudo cloud-init status --wait > /dev/null; docker info > /dev/null'; then
+                echo "$ip listo"; break
+              fi
+              echo "$ip todavia no esta listo (intento $intento)"; sleep 10
+            done
+          done
+
+      - name: Iniciar Swarm en el manager
+        run: |
+          # shellcheck disable=SC2086
+          ssh $SSH_OPCIONES "ec2-user@$MANAGER" 'mkdir -p ~/bodeganube'
+          # shellcheck disable=SC2086
+          scp $SSH_OPCIONES -r docker-compose.swarm.yml postgres swarm "ec2-user@$MANAGER:~/bodeganube/"
+          # shellcheck disable=SC2086
+          ssh $SSH_OPCIONES "ec2-user@$MANAGER" "bash ~/bodeganube/swarm/scripts/init-manager.sh $MANAGER_PRIVADA"
+
+      - name: Unir los workers al cluster
+        run: |
+          # shellcheck disable=SC2086
+          TOKEN=$(ssh $SSH_OPCIONES "ec2-user@$MANAGER" 'docker swarm join-token -q worker')
+          for ip in $WORKERS; do
+            # shellcheck disable=SC2086
+            scp $SSH_OPCIONES swarm/scripts/unir-nodo.sh "ec2-user@$ip:~/"
+            # shellcheck disable=SC2086
+            ssh $SSH_OPCIONES "ec2-user@$ip" "bash ~/unir-nodo.sh worker $TOKEN $MANAGER_PRIVADA"
+          done
+          # shellcheck disable=SC2086
+          ssh $SSH_OPCIONES "ec2-user@$MANAGER" 'docker node ls'
+
+      - name: Crear los secretos y desplegar el stack
+        run: |
+          # La clave M2M viaja por la entrada estandar (no queda en la linea de comandos ni en los logs)
+          # shellcheck disable=SC2086
+          printf 'WEBHOOK_API_KEY=%s\n' "$WEBHOOK_API_KEY" | \
+            ssh $SSH_OPCIONES "ec2-user@$MANAGER" 'umask 077; cat > ~/bodeganube/.secretos.env'
+          # shellcheck disable=SC2086
+          ssh $SSH_OPCIONES "ec2-user@$MANAGER" \
+            "cd ~/bodeganube && REGISTRO=ghcr.io/${GITHUB_REPOSITORY_OWNER,,} bash swarm/scripts/desplegar.sh"
+
+      - name: Verificar el gateway y mostrar el estado
+        run: |
+          for intento in $(seq 1 24); do
+            if curl -fsS "http://$MANAGER:8080/actuator/health"; then echo; break; fi
+            sleep 5
+          done
+          # shellcheck disable=SC2086
+          ssh $SSH_OPCIONES "ec2-user@$MANAGER" 'bash ~/bodeganube/swarm/scripts/estado.sh'
+          {
+            echo "### Cluster Docker Swarm listo"
+            echo "- Gateway: http://$MANAGER:8080"
+            echo "- Valor del secreto **SWARM_HOST**: \`$MANAGER\`"
+          } >> "$GITHUB_STEP_SUMMARY"
