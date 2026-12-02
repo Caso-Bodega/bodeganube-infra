@@ -3,6 +3,11 @@
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $script:Resultados = New-Object System.Collections.ArrayList
 
+# PowerShell 7.4+ corta cualquier respuesta https que traiga un encabezado Location http, aunque sea un 201.
+# Contra API Gateway (https) el 201 de "crear producto" trae la URL interna del microservicio (http://...),
+# asi que se desactiva esa revision. No sigue ninguna redireccion: el 201 no lo es. En 5.1 el parametro no existe.
+$script:PermitirLocationHttp = (Get-Command Invoke-WebRequest).Parameters.ContainsKey('AllowInsecureRedirect')
+
 # Llama a la API y devuelve Status, Json (respuesta ya convertida) y Ms (tiempo de respuesta).
 # No lanza error con 4xx/5xx: esos codigos tambien se revisan en las pruebas.
 function Invoke-Api {
@@ -14,6 +19,7 @@ function Invoke-Api {
     )
     $parametros = @{ Uri = $Url; Method = $Metodo; Headers = $Cabeceras; UseBasicParsing = $true; ContentType = 'application/json' }
     if ($null -ne $Cuerpo) { $parametros.Body = ($Cuerpo | ConvertTo-Json -Depth 6 -Compress) }
+    if ($script:PermitirLocationHttp) { $parametros.AllowInsecureRedirect = $true }
     $reloj = [Diagnostics.Stopwatch]::StartNew()
     try {
         $r = Invoke-WebRequest @parametros
