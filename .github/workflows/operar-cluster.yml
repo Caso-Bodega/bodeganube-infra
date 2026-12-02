@@ -86,7 +86,8 @@ jobs:
           {
             echo "### ${SERVICIO} escalado a ${REPLICAS} replicas"
             echo '```'
-            cat escalar.txt
+            # Sin las lineas de progreso de "docker service scale" (overall progress, verify: Waiting ...)
+            tr -d '\r' < escalar.txt | grep -v -E '^(overall progress|verify: Waiting|[0-9]+/[0-9]+:)' || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
