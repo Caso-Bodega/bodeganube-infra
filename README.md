@@ -25,6 +25,7 @@ bodeganube-infra
 ├── swarm/scripts/              iniciar el manager, unir nodos, crear secretos, desplegar, escalar, estado
 ├── cloudformation/swarm-ec2.yaml   las 3 instancias EC2 del cluster (infraestructura como codigo)
 ├── .github/workflows/infra.yml     pipeline: validar, provisionar EC2, armar el cluster y desplegar el stack
+├── .github/workflows/operar-cluster.yml   manual: estado, escalar, logs o e2e del cluster desde GitHub
 ├── pruebas/                    e2e.ps1 (flujo completo) y carga.ps1 (pico de ventas)
 └── scripts/actualizar-credenciales-aws.ps1   copia las credenciales del Learner Lab a los secretos de GitHub
 ```
@@ -139,6 +140,12 @@ bash swarm/scripts/escalar.sh ms-ordenes 2    # hacia abajo: Swarm detiene 2 rep
 ```
 El gateway llama a `http://ms-ordenes:8082`, una IP virtual que Swarm balancea entre todas las réplicas
 sanas, así que las nuevas empiezan a recibir tráfico apenas quedan healthy, sin tocar la configuración.
+
+**Desde GitHub, sin SSH local:** *Actions* → **Operar el cluster** → *Run workflow*, con la acción `estado`,
+`escalar` (servicio y número de réplicas), `logs` o `e2e`. Las tres primeras entran al manager con los secretos
+`SWARM_HOST` y `SWARM_SSH_KEY` y corren `estado.sh`, `escalar.sh` o `docker service logs`; `e2e` corre
+`pruebas/e2e.ps1` contra Amazon API Gateway con el secreto `WEBHOOK_TOKEN`. La salida queda en el resumen de la
+ejecución, así que cualquier integrante opera y prueba el clúster sin tener la llave del laboratorio ni el token.
 
 ### Actualizar sin cortes
 El pipeline de cada microservicio hace `docker service update --image ghcr.io/caso-bodega/<servicio>:sha-<commit>`.
