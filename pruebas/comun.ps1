@@ -13,6 +13,10 @@ function Invoke-Api {
         [hashtable]$Cabeceras = @{}
     )
     $parametros = @{ Uri = $Url; Method = $Metodo; Headers = $Cabeceras; UseBasicParsing = $true; ContentType = 'application/json' }
+    # En la nube se llama por https (API Gateway), pero los 201 traen en "Location" la URL interna del servicio,
+    # que es http. Desde PowerShell 7.4 eso corta la llamada ("insecure redirection") aunque el 201 no sea una
+    # redireccion. Con este switch no se revisa; los 201 no se siguen igual (solo se siguen los codigos 3xx).
+    if ((Get-Command Invoke-WebRequest).Parameters.ContainsKey('AllowInsecureRedirect')) { $parametros.AllowInsecureRedirect = $true }
     if ($null -ne $Cuerpo) { $parametros.Body = ($Cuerpo | ConvertTo-Json -Depth 6 -Compress) }
     $reloj = [Diagnostics.Stopwatch]::StartNew()
     try {
