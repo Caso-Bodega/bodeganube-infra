@@ -57,7 +57,7 @@ jobs:
       ACCION: ${{ inputs.accion }}
       SERVICIO: ${{ inputs.servicio }}
       REPLICAS: ${{ inputs.replicas }}
-      SSH_OPCIONES: -i ~/.ssh/swarm.pem -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15
+      SSH_OPCIONES: -i ~/.ssh/swarm.pem -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o LogLevel=ERROR
     steps:
       - name: Revisar los secretos y preparar la llave SSH
         if: inputs.accion != 'e2e'
