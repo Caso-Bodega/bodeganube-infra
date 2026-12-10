@@ -216,13 +216,14 @@ secretos de esa cuenta:
 `WEBHOOK_API_KEY` y `WEBHOOK_TOKEN` son comunes. Orden para levantar todo en una cuenta nueva:
 
 1. Learner Lab → *Start Lab*. *AWS Details* → *AWS CLI: Show* (copiar el bloque) y *Download PEM*.
-2. `.\scripts\actualizar-credenciales-aws.ps1 -Integrante nicolas -Llave $HOME\Downloads\labsuser.pem`
+2. `powershell -ExecutionPolicy Bypass -File .\scripts\actualizar-credenciales-aws.ps1 -Integrante nicolas -Llave $HOME\Downloads\labsuser.pem`
    (lee las credenciales del portapapeles; hace falta ser owner de la organización).
 3. *Actions* → **Infraestructura Swarm** → *Run workflow* → integrante `nicolas` (unos 8 minutos). El resumen
    muestra la IP del manager.
-4. `.\scripts\actualizar-credenciales-aws.ps1 -Integrante nicolas -SwarmHost <IP> -SinCredenciales`
+4. `powershell -ExecutionPolicy Bypass -File .\scripts\actualizar-credenciales-aws.ps1 -Integrante nicolas -SwarmHost <IP> -SinCredenciales`
 5. En bodeganube-serverless, *Run workflow* con integrante `nicolas` en **Cola SQS**, **Lambdas** y **API
-   Gateway** (se pueden lanzar juntos: cada uno espera al anterior). El resumen de API Gateway muestra la `ApiUrl`.
+   Gateway**, en ese orden y esperando que cada uno termine en verde antes de lanzar el siguiente (las Lambdas
+   usan la cola y API Gateway usa la Lambda receptora). El resumen de API Gateway muestra la `ApiUrl`.
 6. Los pipelines de los microservicios (*Run workflow* en `main`, integrante `nicolas`) despliegan la versión
    nueva en ese clúster, y **Operar el cluster** lo administra y lo prueba.
 
