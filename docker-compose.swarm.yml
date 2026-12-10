@@ -42,6 +42,9 @@ x-despliegue-java: &despliegue-java
 services:
   postgres:
     image: postgres:16-alpine
+    # 200 conexiones en vez de 100: cada replica abre un pool de hasta 10 y al escalar se suman. El keepalive
+    # TCP cierra solo las conexiones de replicas que murieron (por ejemplo cuando el Learner Lab se apaga).
+    command: ["postgres", "-c", "max_connections=200", "-c", "tcp_keepalives_idle=60", "-c", "tcp_keepalives_interval=10", "-c", "tcp_keepalives_count=6"]
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD_FILE: /run/secrets/DB_PASSWORD
