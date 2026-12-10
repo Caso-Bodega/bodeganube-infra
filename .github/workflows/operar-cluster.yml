@@ -6,22 +6,31 @@
 #     escalar  -> swarm/scripts/escalar.sh <servicio> <replicas> y despues estado.sh.
 #     logs     -> ultimas lineas de "docker service logs" de un servicio.
 #     e2e      -> pruebas/e2e.ps1 contra Amazon API Gateway (webhook -> SQS -> Lambda -> microservicios).
+#     carga    -> pruebas/carga.ps1: N avisos de venta en paralelo y cuanto tarda el sistema en procesarlos.
 #
 # Cualquier integrante con permiso de escritura en el repo lo puede usar: la llave del laboratorio y el token
 # del webhook quedan guardados como secretos y no hay que compartirlos.
 # Secretos de la organizacion: SWARM_HOST (IP elastica del manager), SWARM_SSH_KEY (contenido de labsuser.pem)
 # y WEBHOOK_TOKEN (token del canal de ventas que valida la Lambda receptora).
+#
+# Cuenta por integrante: con "integrante" = nicolas o brandon se usa el cluster de SU Learner Lab, con los
+# secretos SWARM_HOST_<NOMBRE> y SWARM_SSH_KEY_<NOMBRE>. Para e2e y carga hay que escribir su ApiUrl.
 # =====================================================================================================
 name: Operar el cluster
-run-name: "Operar el cluster: ${{ inputs.accion }} ${{ (inputs.accion == 'escalar' || inputs.accion == 'logs') && inputs.servicio || '' }} ${{ inputs.accion == 'escalar' && inputs.replicas || '' }}"
+run-name: "Operar el cluster (${{ inputs.integrante }}): ${{ inputs.accion }} ${{ (inputs.accion == 'escalar' || inputs.accion == 'logs') && inputs.servicio || '' }} ${{ inputs.accion == 'escalar' && inputs.replicas || '' }}${{ inputs.accion == 'carga' && format('{0} avisos', inputs.cantidad) || '' }}"
 
 on:
   workflow_dispatch:
     inputs:
-      accion:
-        description: "Que hacer: estado, escalar, logs o e2e (prueba de extremo a extremo)"
+      integrante:
+        description: "Cluster de que cuenta de AWS (Learner Lab)"
         type: choice
-        options: [estado, escalar, logs, e2e]
+        options: [lucas, nicolas, brandon]
+        default: lucas
+      accion:
+        description: "Que hacer: estado, escalar, logs, e2e (prueba de extremo a extremo) o carga"
+        type: choice
+        options: [estado, escalar, logs, e2e, carga]
         default: estado
       servicio:
         description: "Servicio (para escalar o ver logs)"
@@ -33,48 +42,61 @@ on:
         type: choice
         options: ["1", "2", "3", "4", "5", "6"]
         default: "4"
+      cantidad:
+        description: "Avisos de venta en paralelo (solo para carga)"
+        type: choice
+        options: ["50", "100", "200"]
+        default: "100"
+      api_url:
+        description: "ApiUrl de API Gateway (solo e2e y carga; vacio = la de lucas)"
+        type: string
+        default: ""
 
-# Una operacion por SSH a la vez sobre el cluster; la prueba e2e va por su cuenta.
+# Una operacion por SSH a la vez sobre cada cluster; las pruebas (e2e y carga) van por su cuenta.
 concurrency:
-  group: operar-cluster-${{ inputs.accion == 'e2e' && 'e2e' || 'ssh' }}
+  group: operar-cluster-${{ inputs.integrante }}-${{ (inputs.accion == 'e2e' || inputs.accion == 'carga') && 'pruebas' || 'ssh' }}
   cancel-in-progress: false
 
 permissions:
   contents: read
 
 env:
-  # Salida ApiUrl del stack bodeganube-api (bodeganube-serverless)
-  API_URL: https://t0ofy4uu79.execute-api.us-east-1.amazonaws.com
+  INTEGRANTE: ${{ inputs.integrante }}
+  # Sufijo de los secretos de la cuenta elegida: "" para lucas, "_nicolas" o "_brandon" para los demas
+  SUFIJO: ${{ inputs.integrante != 'lucas' && format('_{0}', inputs.integrante) || '' }}
+  # Salida ApiUrl del stack bodeganube-api (bodeganube-serverless) de la cuenta elegida
+  API_URL: ${{ inputs.api_url || (inputs.integrante == 'lucas' && 'https://t0ofy4uu79.execute-api.us-east-1.amazonaws.com' || '') }}
 
 jobs:
   operar:
-    name: Operar el cluster (${{ inputs.accion }})
+    name: Operar el cluster de ${{ inputs.integrante }} (${{ inputs.accion }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      SWARM_HOST: ${{ secrets.SWARM_HOST }}
-      SWARM_SSH_KEY: ${{ secrets.SWARM_SSH_KEY }}
+      SWARM_HOST: ${{ secrets[format('SWARM_HOST{0}', inputs.integrante != 'lucas' && format('_{0}', inputs.integrante) || '')] }}
       ACCION: ${{ inputs.accion }}
       SERVICIO: ${{ inputs.servicio }}
       REPLICAS: ${{ inputs.replicas }}
       SSH_OPCIONES: -i ~/.ssh/swarm.pem -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o LogLevel=ERROR
     steps:
       - name: Revisar los secretos y preparar la llave SSH
-        if: inputs.accion != 'e2e'
+        if: inputs.accion != 'e2e' && inputs.accion != 'carga'
+        env:
+          SWARM_SSH_KEY: ${{ secrets[format('SWARM_SSH_KEY{0}', env.SUFIJO)] }}
         run: |
           for s in SWARM_HOST SWARM_SSH_KEY; do
-            if [ -z "${!s}" ]; then echo "::error::Falta el secreto $s en la organizacion"; exit 1; fi
+            if [ -z "${!s}" ]; then echo "::error::Falta el secreto ${s}${SUFIJO^^} en la organizacion (cuenta de ${INTEGRANTE})"; exit 1; fi
           done
           mkdir -p ~/.ssh
           printf '%s\n' "$SWARM_SSH_KEY" > ~/.ssh/swarm.pem
           chmod 600 ~/.ssh/swarm.pem
 
       - name: Comprobar que el manager responde
-        if: inputs.accion != 'e2e'
+        if: inputs.accion != 'e2e' && inputs.accion != 'carga'
         run: |
           # shellcheck disable=SC2086
           if ! ssh $SSH_OPCIONES "ec2-user@$SWARM_HOST" 'docker node ls > /dev/null'; then
-            echo "::error::No se pudo entrar al manager $SWARM_HOST. Revisa que el Learner Lab este encendido (Start Lab) y espera 5 minutos."
+            echo "::error::No se pudo entrar al manager del cluster de ${INTEGRANTE}. Revisa que su Learner Lab este encendido (Start Lab) y espera 5 minutos."
             exit 1
           fi
 
@@ -84,7 +106,7 @@ jobs:
           # shellcheck disable=SC2086
           ssh $SSH_OPCIONES "ec2-user@$SWARM_HOST" "bash ~/bodeganube/swarm/scripts/escalar.sh $SERVICIO $REPLICAS" 2>&1 | tee escalar.txt
           {
-            echo "### ${SERVICIO} escalado a ${REPLICAS} replicas"
+            echo "### ${SERVICIO} escalado a ${REPLICAS} replicas (cluster de ${INTEGRANTE})"
             echo '```'
             # Sin las lineas de progreso de "docker service scale" (overall progress, verify: Waiting ...)
             tr -d '\r' < escalar.txt | grep -v -E '^(overall progress|verify: Waiting|[0-9]+/[0-9]+:)' || true
@@ -97,7 +119,7 @@ jobs:
           # shellcheck disable=SC2086
           ssh $SSH_OPCIONES "ec2-user@$SWARM_HOST" 'bash ~/bodeganube/swarm/scripts/estado.sh' | tee estado.txt
           {
-            echo "### Estado del cluster Docker Swarm"
+            echo "### Estado del cluster Docker Swarm de ${INTEGRANTE}"
             echo '```'
             cat estado.txt
             echo '```'
@@ -109,26 +131,35 @@ jobs:
           # shellcheck disable=SC2086
           ssh $SSH_OPCIONES "ec2-user@$SWARM_HOST" "docker service logs bodeganube_$SERVICIO --tail 60 --no-task-ids --no-trunc 2>&1" | tee logs.txt
           {
-            echo "### Ultimas lineas de ${SERVICIO}"
+            echo "### Ultimas lineas de ${SERVICIO} (cluster de ${INTEGRANTE})"
             echo '```'
             tail -n 40 logs.txt
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Descargar el codigo
-        if: inputs.accion == 'e2e'
+        if: inputs.accion == 'e2e' || inputs.accion == 'carga'
         uses: actions/checkout@v4
 
-      - name: Prueba de extremo a extremo contra Amazon API Gateway (e2e.ps1)
-        if: inputs.accion == 'e2e'
+      - name: Prueba ${{ inputs.accion }} contra Amazon API Gateway
+        if: inputs.accion == 'e2e' || inputs.accion == 'carga'
         shell: pwsh
         env:
           WEBHOOK_TOKEN: ${{ secrets.WEBHOOK_TOKEN }}
+          CANTIDAD: ${{ inputs.cantidad }}
         run: |
+          if (-not $env:API_URL) { Write-Output "::error::Escribe la ApiUrl de $env:INTEGRANTE en el campo api_url (salida ApiUrl del pipeline API Gateway)"; exit 1 }
           if (-not $env:WEBHOOK_TOKEN) { Write-Output "::error::Falta el secreto WEBHOOK_TOKEN en la organizacion"; exit 1 }
-          ./pruebas/e2e.ps1 -ApiUrl $env:API_URL -WebhookToken $env:WEBHOOK_TOKEN 6>&1 | Tee-Object -FilePath e2e.txt
+          $apiUrl = $env:API_URL.Trim().TrimEnd('/')
+          if ($env:ACCION -eq 'e2e') {
+            $titulo = "Prueba de extremo a extremo contra $apiUrl"
+            ./pruebas/e2e.ps1 -ApiUrl $apiUrl -WebhookToken $env:WEBHOOK_TOKEN 6>&1 | Tee-Object -FilePath salida.txt
+          } else {
+            $titulo = "Prueba de carga: $env:CANTIDAD avisos en paralelo contra $apiUrl"
+            ./pruebas/carga.ps1 -ApiUrl $apiUrl -WebhookToken $env:WEBHOOK_TOKEN -Cantidad ([int]$env:CANTIDAD) 6>&1 | Tee-Object -FilePath salida.txt
+          }
           $codigo = $LASTEXITCODE
-          if (Select-String -Path e2e.txt -Pattern 'FALLA' -Quiet) { $codigo = 1 }
-          @("### Prueba de extremo a extremo contra $env:API_URL", '```') + (Get-Content e2e.txt) + '```' |
+          if (Select-String -Path salida.txt -Pattern 'FALLA' -Quiet) { $codigo = 1 }
+          @("### $titulo (cuenta de $env:INTEGRANTE)", '```') + (Get-Content salida.txt) + '```' |
             Out-File -Append -FilePath $env:GITHUB_STEP_SUMMARY
           exit $codigo

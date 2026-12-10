@@ -142,7 +142,7 @@ El gateway llama a `http://ms-ordenes:8082`, una IP virtual que Swarm balancea e
 sanas, así que las nuevas empiezan a recibir tráfico apenas quedan healthy, sin tocar la configuración.
 
 **Desde GitHub, sin SSH local:** *Actions* → **Operar el cluster** → *Run workflow*, con la acción `estado`,
-`escalar` (servicio y número de réplicas), `logs` o `e2e`. Las tres primeras entran al manager con los secretos
+`escalar` (servicio y número de réplicas), `logs`, `e2e` o `carga` (50, 100 o 200 avisos en paralelo). Las tres primeras entran al manager con los secretos
 `SWARM_HOST` y `SWARM_SSH_KEY` y corren `estado.sh`, `escalar.sh` o `docker service logs`; `e2e` corre
 `pruebas/e2e.ps1` contra Amazon API Gateway con el secreto `WEBHOOK_TOKEN`. La salida queda en el resumen de la
 ejecución, así que cualquier integrante opera y prueba el clúster sin tener la llave del laboratorio ni el token.
@@ -201,6 +201,34 @@ El resumen de la ejecución muestra la IP del manager: ese es el valor del secre
 - Las instancias se apagan cuando termina la sesión del laboratorio y vuelven a encender con *Start Lab*. El
   clúster se recupera solo (Swarm guarda su estado y el manager mantiene su IP elástica).
 - El rol `LabRole` y la llave `vockey` ya existen en la cuenta; la plantilla no crea roles IAM.
+
+### Cuenta de AWS por integrante
+Cada integrante despliega el sistema completo en **su propio** Learner Lab. Los pipelines que crean o actualizan
+recursos tienen, en *Run workflow*, el campo **integrante** (`lucas`, `nicolas` o `brandon`), y con él eligen los
+secretos de esa cuenta:
+
+| Secreto | lucas (y los push a `main`) | nicolas | brandon |
+|---|---|---|---|
+| Credenciales del Learner Lab | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | los mismos con `_NICOLAS` | los mismos con `_BRANDON` |
+| Llave `labsuser.pem` | `SWARM_SSH_KEY` | `SWARM_SSH_KEY_NICOLAS` | `SWARM_SSH_KEY_BRANDON` |
+| IP del manager | `SWARM_HOST` | `SWARM_HOST_NICOLAS` | `SWARM_HOST_BRANDON` |
+
+`WEBHOOK_API_KEY` y `WEBHOOK_TOKEN` son comunes. Orden para levantar todo en una cuenta nueva:
+
+1. Learner Lab → *Start Lab*. *AWS Details* → *AWS CLI: Show* (copiar el bloque) y *Download PEM*.
+2. `powershell -ExecutionPolicy Bypass -File .\scripts\actualizar-credenciales-aws.ps1 -Integrante nicolas -Llave $HOME\Downloads\labsuser.pem`
+   (lee las credenciales del portapapeles; hace falta ser owner de la organización).
+3. *Actions* → **Infraestructura Swarm** → *Run workflow* → integrante `nicolas` (unos 8 minutos). El resumen
+   muestra la IP del manager.
+4. `powershell -ExecutionPolicy Bypass -File .\scripts\actualizar-credenciales-aws.ps1 -Integrante nicolas -SwarmHost <IP> -SinCredenciales`
+5. En bodeganube-serverless, *Run workflow* con integrante `nicolas` en **Cola SQS**, **Lambdas** y **API
+   Gateway**, en ese orden y esperando que cada uno termine en verde antes de lanzar el siguiente (las Lambdas
+   usan la cola y API Gateway usa la Lambda receptora). El resumen de API Gateway muestra la `ApiUrl`.
+6. Los pipelines de los microservicios (*Run workflow* en `main`, integrante `nicolas`) despliegan la versión
+   nueva en ese clúster, y **Operar el cluster** lo administra y lo prueba.
+
+En cada sesión nueva del laboratorio solo se repiten el paso 1 y el 2 sin `-Llave` (las credenciales duran 4
+horas). La IP del manager y la `ApiUrl` no cambian.
 
 ## 4. Pruebas de extremo a extremo y de carga
 Scripts de PowerShell (Windows PowerShell 5.1 o PowerShell 7) en `pruebas/`:
