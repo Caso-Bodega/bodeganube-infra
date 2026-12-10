@@ -65,8 +65,9 @@ jobs:
     needs: validar
     if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # La IP publica del manager no sale de este job: cuando ya esta guardada en un secreto (SWARM_HOST),
+    # GitHub descarta la salida ("Skip output 'manager' since it may contain secret"). El job 3 la lee del stack.
     outputs:
-      manager: ${{ steps.ips.outputs.manager }}
       manager_privada: ${{ steps.ips.outputs.manager_privada }}
       workers: ${{ steps.ips.outputs.workers }}
     steps:
@@ -112,7 +113,6 @@ jobs:
             --filters "Name=tag:Proyecto,Values=$PROYECTO" "Name=tag:Rol,Values=worker" "Name=instance-state-name,Values=running" \
             --query "Reservations[].Instances[].PublicIpAddress" --output text | tr '\t' ' ')
           {
-            echo "manager=$(salida ManagerIpPublica)"
             echo "manager_privada=$(salida ManagerIpPrivada)"
             echo "workers=$WORKERS"
           } >> "$GITHUB_OUTPUT"
@@ -123,7 +123,6 @@ jobs:
     needs: provisionar
     runs-on: ubuntu-latest
     env:
-      MANAGER: ${{ needs.provisionar.outputs.manager }}
       MANAGER_PRIVADA: ${{ needs.provisionar.outputs.manager_privada }}
       WORKERS: ${{ needs.provisionar.outputs.workers }}
       WEBHOOK_API_KEY: ${{ secrets.WEBHOOK_API_KEY }}
@@ -131,6 +130,23 @@ jobs:
     steps:
       - name: Descargar el codigo
         uses: actions/checkout@v4
+
+      - name: Credenciales de AWS (Learner Lab de ${{ env.INTEGRANTE }})
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets[format('AWS_ACCESS_KEY_ID{0}', env.SUFIJO)] }}
+          aws-secret-access-key: ${{ secrets[format('AWS_SECRET_ACCESS_KEY{0}', env.SUFIJO)] }}
+          aws-session-token: ${{ secrets[format('AWS_SESSION_TOKEN{0}', env.SUFIJO)] }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Obtener la IP publica del manager
+        run: |
+          MANAGER=$(aws cloudformation describe-stacks --stack-name "$STACK_CFN" \
+            --query "Stacks[0].Outputs[?OutputKey=='ManagerIpPublica'].OutputValue" --output text)
+          if [ -z "$MANAGER" ] || [ "$MANAGER" = "None" ]; then
+            echo "::error::El stack $STACK_CFN no entrego la IP publica del manager"; exit 1
+          fi
+          echo "MANAGER=$MANAGER" >> "$GITHUB_ENV"
 
       - name: Revisar los secretos y preparar la llave SSH
         env:
@@ -199,5 +215,6 @@ jobs:
           {
             echo "### Cluster Docker Swarm listo en la cuenta de ${INTEGRANTE}"
             echo "- Gateway: http://$MANAGER:8080"
-            echo "- Valor del secreto **SWARM_HOST${SUFIJO^^}**: \`$MANAGER\` (IP elastica: no cambia entre sesiones del lab)"
+            echo "- Valor del secreto **SWARM_HOST${SUFIJO^^}**: \`$MANAGER\` (IP elastica: no cambia entre sesiones del lab;"
+            echo "  si aparece \`***\` es porque esa IP ya esta guardada en el secreto)"
           } >> "$GITHUB_STEP_SUMMARY"
